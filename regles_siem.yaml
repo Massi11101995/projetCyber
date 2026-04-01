@@ -1,0 +1,175 @@
+# ============================================================
+# Règles SIEM — TechnoSite Industrie
+# Format : YAML (compatible Wazuh / ELK / Sigma)
+# Auteur  : [Votre Nom] — Master 2 Cybersécurité 2026
+# ============================================================
+
+rules:
+
+  # ─── Règle 1 : Détection Brute Force SSH ─────────────────
+  - id: TECH-001
+    name: detection_brute_force_ssh
+    description: >
+      Alerte si plus de 5 échecs d'authentification SSH depuis
+      la même adresse IP en moins de 60 secondes.
+    severity: HIGH
+    category: authentication
+    condition:
+      event_type: auth_failure
+      service: ssh
+      threshold: 5
+      timewindow: 60s
+      group_by: src_ip
+    action:
+      - alert: SOC
+      - block_ip: true
+        duration: 1h
+      - log:
+          format: json
+          path: /var/log/siem/brute_force.json
+
+  # ─── Règle 2 : Tentative pivot IT → OT ───────────────────
+  - id: TECH-002
+    name: tentative_pivot_it_vers_ot
+    description: >
+      Détecte toute connexion depuis le VLAN 10 (IT) vers le
+      VLAN 20 (OT) utilisant un protocole non autorisé.
+      Protocoles autorisés : Modbus/TCP (port 502), OPC-UA (4840).
+    severity: CRITICAL
+    category: lateral_movement
+    condition:
+      src_vlan: 10
+      dst_vlan: 20
+      protocol:
+        not_in: [Modbus, OPC-UA]
+      ports:
+        not_in: [502, 4840]
+    action:
+      - alert: SOC_URGENT
+      - drop_packet: true
+      - log:
+          format: json
+          path: /var/log/siem/pivot_it_ot.json
+      - notify:
+          channel: email
+          recipients: [soc@technosite.fr, rssi@technosite.fr]
+
+  # ─── Règle 3 : Injection SQL sur application web ─────────
+  - id: TECH-003
+    name: detection_injection_sql
+    description: >
+      Détecte des patterns d'injection SQL dans les requêtes HTTP
+      à destination de l'application web de maintenance (DMZ).
+    severity: HIGH
+    category: web_attack
+    condition:
+      event_type: http_request
+      dst_zone: DMZ
+      payload_contains:
+        patterns:
+          - "' OR '"
+          - "UNION SELECT"
+          - "1=1--"
+          - "DROP TABLE"
+          - "xp_cmdshell"
+    action:
+      - alert: SOC
+      - block_request: true
+      - log:
+          format: json
+          path: /var/log/siem/sql_injection.json
+
+  # ─── Règle 4 : Flux MQTT non chiffré détecté ─────────────
+  - id: TECH-004
+    name: mqtt_non_chiffre
+    description: >
+      Alerte si un flux MQTT est détecté sur le port 1883 (non chiffré)
+      au lieu du port 8883 (MQTTs / TLS). Indique une mauvaise config IoT.
+    severity: MEDIUM
+    category: encryption_failure
+    condition:
+      event_type: network_flow
+      protocol: MQTT
+      dst_port: 1883
+      src_zone: OT
+    action:
+      - alert: SOC
+      - log:
+          format: json
+          path: /var/log/siem/mqtt_cleartext.json
+
+  # ─── Règle 5 : Connexion VPN hors horaires ───────────────
+  - id: TECH-005
+    name: connexion_vpn_hors_horaires
+    description: >
+      Alerte si une connexion VPN réussie est établie en dehors
+      des horaires de travail (avant 6h ou après 22h, ou weekend).
+    severity: MEDIUM
+    category: anomalous_access
+    condition:
+      event_type: vpn_auth_success
+      time_condition:
+        or:
+          - hour: { lt: 6 }
+          - hour: { gt: 22 }
+          - weekday: { in: [Saturday, Sunday] }
+    action:
+      - alert: SOC
+      - require_mfa_reverification: true
+      - log:
+          format: json
+          path: /var/log/siem/vpn_anomalies.json
+
+  # ─── Règle 6 : Scan réseau interne détecté ───────────────
+  - id: TECH-006
+    name: scan_reseau_interne
+    description: >
+      Détecte un scan de ports interne (Nmap-like) :
+      connexions vers plus de 20 ports distincts depuis le même hôte
+      en moins de 30 secondes.
+    severity: HIGH
+    category: reconnaissance
+    condition:
+      event_type: network_flow
+      src_zone: IT
+      unique_dst_ports:
+        threshold: 20
+        timewindow: 30s
+      group_by: src_ip
+    action:
+      - alert: SOC
+      - isolate_host: true
+      - log:
+          format: json
+          path: /var/log/siem/port_scan.json
+
+  # ─── Règle 7 : Exfiltration de données suspecte ──────────
+  - id: TECH-007
+    name: exfiltration_donnees_suspecte
+    description: >
+      Alerte si un volume de données sortant anormalement élevé
+      est détecté depuis la zone IT vers l'extérieur
+      (plus de 500 Mo en dehors des fenêtres de sauvegarde).
+    severity: HIGH
+    category: data_exfiltration
+    condition:
+      event_type: network_flow
+      direction: outbound
+      src_zone: IT
+      dst_zone: INTERNET
+      data_volume:
+        threshold: 500MB
+        timewindow: 10min
+      exclude_schedule:
+        - name: backup_window
+          time: "02:00-04:00"
+          weekday: [Monday, Wednesday, Friday]
+    action:
+      - alert: SOC_URGENT
+      - throttle_connection: true
+      - log:
+          format: json
+          path: /var/log/siem/exfiltration.json
+      - notify:
+          channel: [email, sms]
+          recipients: [rssi@technosite.fr]
